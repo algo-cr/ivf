@@ -1,0 +1,19 @@
+name: ivf
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Thread-safe, pure-Crystal vector indexes: exact FlatIndex, 8-bit Scalar Quantized
+  (Sq8Index / ScalarQuantizedIndex), Inverted File Flat (IvfFlatIndex with k-means++
+  Voronoi partitioning), and Inverted File Product Quantization (IvfPqIndex with
+  residual PQ + ADC search).
+
+dependencies:
+  vector-distance:
+    github: algo-cr/vector-distance
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
