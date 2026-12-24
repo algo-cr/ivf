@@ -1,6 +1,5 @@
 name: ivf
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -14,6 +13,10 @@ dependencies:
   vector-distance:
     github: algo-cr/vector-distance
     branch: main
+
+homepage: https://github.com/algo-cr/ivf
+repository: https://github.com/algo-cr/ivf
+documentation: https://algo-cr.github.io/ivf
 
 crystal: '>= 1.22.0'
 license: MIT

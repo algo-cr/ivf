@@ -35,7 +35,7 @@ require "vector-distance"
 # ```
 module Ivf
   # Current version of the `ivf` shard.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Base exception class re-exported from `VectorDistance` for quantizer and
   # distance-computation errors.
