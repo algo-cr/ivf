@@ -2,7 +2,7 @@ require "./spec_helper"
 
 describe Ivf do
   it "exposes VERSION, Error, and Metric aliases" do
-    Ivf::VERSION.should eq("0.1.0")
+    Ivf::VERSION.should eq("1.0.0")
     Ivf::Error.should eq(VectorDistance::Error)
     Ivf::Metric.should eq(VectorDistance::Metric)
     Ivf::Sq8Index.should eq(Ivf::ScalarQuantizedIndex)
