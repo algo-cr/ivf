@@ -12,7 +12,7 @@ description: |
 dependencies:
   vector-distance:
     github: algo-cr/vector-distance
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/algo-cr/ivf
 repository: https://github.com/algo-cr/ivf

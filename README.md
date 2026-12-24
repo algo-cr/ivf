@@ -27,7 +27,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   ivf:
     github: algo-cr/ivf
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
