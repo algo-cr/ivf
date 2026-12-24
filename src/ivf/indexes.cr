@@ -362,6 +362,22 @@ module Ivf
 
   # Exact brute-force nearest-neighbor vector index (100% recall ground-truth
   # baseline for recall evaluation and small-to-medium datasets).
+  #
+  # Stores `Float32` vectors in a contiguous buffer (L2-normalized on insert
+  # when using `Metric::Cosine`) and uses 4-way batched SIMD scans for `Cosine`,
+  # `L2`, and `DotProduct`, alongside exact kernels for `L1`, `Hamming`, and
+  # `Chebyshev`. All operations are thread-safe via `Sync::RWLock`.
+  #
+  # ```
+  # require "ivf"
+  #
+  # flat = Ivf::FlatIndex.new(metric: Ivf::Metric::Cosine)
+  # flat.add(1_i64, [1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32])
+  # flat.add(2_i64, [0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32])
+  #
+  # hits = flat.search([0.9_f32, 0.1_f32, 0.0_f32, 0.0_f32], 1)
+  # hits.first[0] # => 1_i64
+  # ```
   class FlatIndex
     private class FlatScratch
       getter query_buf : Pointer(Float32)
@@ -383,7 +399,10 @@ module Ivf
       end
     end
 
+    # Distance / similarity metric used by this index.
     getter metric : Metric
+
+    # Dimensionality of indexed vectors, or `nil` until the first vector is added.
     getter dimension : Int32?
 
     @lock = Sync::RWLock.new
@@ -397,6 +416,7 @@ module Ivf
     @vec_cap : Int32 = 0
     @vec_buf : Pointer(Float32) = Pointer(Float32).null
 
+    # Creates an empty exact brute-force index using *metric*.
     def initialize(@metric : Metric = Metric::Cosine)
       @ids = [] of Int64
       @id_to_slot = {} of Int64 => Int32
@@ -405,18 +425,28 @@ module Ivf
       @scratch_free_mask = Atomic(UInt64).new(1_u64)
     end
 
+    # Returns the number of vectors currently stored in the index.
     def size : Int32
       @lock.read { @ids.size }
     end
 
+    # Returns `true` if the index contains no vectors.
     def empty? : Bool
       size == 0
     end
 
+    # Returns `true` if a vector with the given *id* is present in the index.
     def contains?(id : Int64) : Bool
       @lock.read { @id_to_slot.has_key?(id) }
     end
 
+    # Inserts or overwrites (upserts) the vector associated with *id*.
+    #
+    # The first inserted vector establishes `#dimension` for the index. When
+    # `#metric` is `Metric::Cosine`, the stored copy is L2-normalized.
+    #
+    # Raises `ArgumentError` if *vector* is empty, contains non-finite values
+    # (`NaN` or `Infinity`), or does not match the index's `#dimension`.
     def add(id : Int64, vector : Array(Float32) | Slice(Float32)) : Nil
       src_ptr = vector.to_unsafe
       src_len = vector.size
@@ -450,6 +480,9 @@ module Ivf
       end
     end
 
+    # Removes the vector with the given *id* in O(1) swap-remove time.
+    #
+    # Returns `true` if the vector existed and was removed, or `false` otherwise.
     def delete(id : Int64) : Bool
       @lock.write do
         slot = @id_to_slot.delete(id)
@@ -466,6 +499,15 @@ module Ivf
       end
     end
 
+    # Searches for up to *k* exact nearest neighbors to *query*.
+    #
+    # Returns an array of `{id, distance}` tuples sorted ascending by
+    # `{distance, id}` (for `Metric::DotProduct`, distances are negated inner
+    # products so smaller values indicate higher similarity). Returns an empty
+    # array when `k <= 0` or the index is empty.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(query : Array(Float32) | Slice(Float32), k : Int32) : Array({Int64, Float64})
       return [] of {Int64, Float64} if k <= 0
       VectorDistance.validate_finite!(query.to_unsafe, query.size)
@@ -515,6 +557,15 @@ module Ivf
       end
     end
 
+    # Searches for up to *k* exact nearest neighbors to *query* whose IDs
+    # satisfy *filter*.
+    #
+    # The block is evaluated for each indexed ID before computing its distance.
+    # Returns `{id, distance}` tuples sorted ascending by `{distance, id}`, or
+    # an empty array when `k <= 0` or the index is empty.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -783,7 +834,26 @@ module Ivf
   # 8-bit Scalar Quantized (`SQ8` / `Int8`) vector index achieving 4x memory
   # compression over `Float32` storage with per-dimension affine quantization
   # delegated to `VectorDistance::ScalarQuantizer` and algebraic SIMD query
-  # evaluation (`query_base + scale * dot_i8_i8`).
+  # evaluation (`query_base + scale * dot_i16_i8`).
+  #
+  # Also accessible under the concise alias `Sq8Index`. Vectors may be inserted
+  # after an explicit `#train` call, or staged beforehand and lazily auto-trained
+  # on the first `#search`. All operations are thread-safe via `Sync::RWLock`.
+  #
+  # ```
+  # require "ivf"
+  #
+  # rng = Random.new(42)
+  # vectors = Array.new(64) { Array.new(16) { rng.next_float.to_f32 } }
+  #
+  # sq8 = Ivf::Sq8Index.new(metric: Ivf::Metric::Cosine)
+  # sq8.train(vectors)
+  # vectors.each_with_index { |vec, i| sq8.add(i.to_i64, vec) }
+  #
+  # hits = sq8.search(vectors[0], 5)
+  # hits.first[0]    # => 0_i64
+  # sq8.memory_bytes # => 1024_i64
+  # ```
   class ScalarQuantizedIndex
     private class Sq8Scratch
       getter query_buf : Pointer(Float32)
@@ -811,7 +881,10 @@ module Ivf
       end
     end
 
+    # Distance / similarity metric used by this index.
     getter metric : Metric
+
+    # Dimensionality of indexed vectors, or `nil` until `#train` or `#add` establishes it.
     getter dimension : Int32?
 
     @lock = Sync::RWLock.new
@@ -835,6 +908,7 @@ module Ivf
     # Staging vectors before `train` is explicitly called (cleared once trained)
     @staging_vecs : Array(Array(Float32))
 
+    # Creates an untrained 8-bit scalar quantized index using *metric*.
     def initialize(@metric : Metric = Metric::Cosine)
       @sq = VectorDistance::ScalarQuantizer.new
       @ids = [] of Int64
@@ -845,29 +919,39 @@ module Ivf
       @scratch_free_mask = Atomic(UInt64).new(1_u64)
     end
 
+    # Returns the number of vectors currently stored (or staged) in the index.
     def size : Int32
       @lock.read { @ids.size }
     end
 
+    # Returns `true` if the index contains no vectors.
     def empty? : Bool
       size == 0
     end
 
+    # Returns `true` once quantization parameters have been calibrated via
+    # `#train` or lazy auto-training on `#search`.
     def trained? : Bool
       @lock.read { @sq.trained? }
     end
 
+    # Returns `true` if a vector with the given *id* is present in the index.
     def contains?(id : Int64) : Bool
       @lock.read { @id_to_slot.has_key?(id) }
     end
 
-    # Quantized vector payload footprint in bytes (`size * dim` bytes vs `size * dim * 4` for Float32).
+    # Returns the quantized vector payload footprint in bytes
+    # (`size * dimension` bytes vs `size * dimension * 4` for raw `Float32`).
     def memory_bytes : Int64
       @lock.read { @ids.size.to_i64 * @dim.to_i64 }
     end
 
-    # Calibrates per-dimension `[min, max]` quantization parameters from `vectors`
-    # via `VectorDistance::ScalarQuantizer` and quantizes any previously staged vectors.
+    # Calibrates per-dimension `[min, max]` quantization parameters from *vectors*
+    # via `VectorDistance::ScalarQuantizer` and quantizes any previously staged
+    # vectors.
+    #
+    # Raises `ArgumentError` if *vectors* is empty, contains 0-dimensional
+    # vectors, contains non-finite values, or has mismatched dimensions.
     def train(vectors : Array(Array(Float32))) : Nil
       raise ArgumentError.new("Cannot train ScalarQuantizedIndex on empty vector set") if vectors.empty?
       first_dim = vectors[0].size
@@ -885,6 +969,14 @@ module Ivf
       end
     end
 
+    # Inserts or overwrites (upserts) the vector associated with *id*.
+    #
+    # If the index is already `#trained?`, *vector* is immediately quantized
+    # into 8-bit `Int8` codes; otherwise it is staged in full precision until
+    # `#train` is called or the first `#search` triggers lazy auto-training.
+    #
+    # Raises `ArgumentError` if *vector* is empty, contains non-finite values,
+    # or does not match the index's `#dimension`.
     def add(id : Int64, vector : Array(Float32) | Slice(Float32)) : Nil
       src_ptr = vector.to_unsafe
       src_len = vector.size
@@ -938,6 +1030,9 @@ module Ivf
       end
     end
 
+    # Removes the vector with the given *id* in O(1) swap-remove time.
+    #
+    # Returns `true` if the vector existed and was removed, or `false` otherwise.
     def delete(id : Int64) : Bool
       @lock.write do
         slot = @id_to_slot.delete(id)
@@ -960,6 +1055,17 @@ module Ivf
       end
     end
 
+    # Searches for up to *k* approximate nearest neighbors to *query* using
+    # asymmetric quantized distance evaluation.
+    #
+    # If the index has not been trained yet and contains staged vectors, this
+    # method automatically calibrates the quantizer from the staged vectors
+    # before running the search. Returns `{id, distance}` tuples sorted
+    # ascending by `{distance, id}`, or an empty array when `k <= 0` or the
+    # index is empty.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(query : Array(Float32) | Slice(Float32), k : Int32) : Array({Int64, Float64})
       return [] of {Int64, Float64} if k <= 0
       VectorDistance.validate_finite!(query.to_unsafe, query.size)
@@ -1029,6 +1135,16 @@ module Ivf
       end
     end
 
+    # Searches for up to *k* approximate nearest neighbors to *query* whose IDs
+    # satisfy *filter*.
+    #
+    # Lazily auto-trains from staged vectors if the index is not yet trained.
+    # The block is evaluated for each candidate ID before distance computation.
+    # Returns `{id, distance}` tuples sorted ascending by `{distance, id}`, or
+    # an empty array when `k <= 0` or the index is empty.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -1572,8 +1688,33 @@ module Ivf
   alias Sq8Index = ScalarQuantizedIndex
 
   # Inverted File Flat (`IVF-Flat`) vector index partitioning vectors into `nlist`
-  # k-means++ Voronoi cells (using L2 Voronoi assignment for accurate DotProduct
+  # k-means++ Voronoi cells (using L2 Voronoi assignment for accurate `DotProduct`
   # MIPS) with contiguous per-cluster vector storage and batched 4-way SIMD scan.
+  #
+  # At query time, only the `nprobe` closest centroids are scanned (achieving
+  # 100% exact recall when `nprobe >= nlist`). Vectors inserted before an
+  # explicit `#train` call are staged and automatically clustered on the first
+  # `#search` once `#size >= #nlist` (while `#size < #nlist`, searches fall back
+  # to an exact scan over the staging list). All operations are thread-safe via
+  # `Sync::RWLock`.
+  #
+  # ```
+  # require "ivf"
+  #
+  # rng = Random.new(42)
+  # vectors = Array.new(64) { Array.new(16) { rng.next_float.to_f32 } }
+  #
+  # ivf = Ivf::IvfFlatIndex.new(metric: Ivf::Metric::Cosine, nlist: 8, nprobe: 4)
+  # ivf.train(vectors)
+  # vectors.each_with_index { |vec, i| ivf.add(i.to_i64, vec) }
+  #
+  # hits = ivf.search(vectors[0], 5)
+  # hits.first[0] # => 0_i64
+  #
+  # # Override nprobe per query and filter candidate IDs
+  # even_hits = ivf.search(vectors[0], 5, nprobe: 8) { |id| id.even? }
+  # even_hits.all? { |id, _| id.even? } # => true
+  # ```
   class IvfFlatIndex
     # Contiguous per-cluster posting list (zero tombstones, sequential cache-line scan).
     private class FlatClusterList
@@ -1643,10 +1784,22 @@ module Ivf
       end
     end
 
+    # Distance / similarity metric used by this index.
     getter metric : Metric
+
+    # Target number of coarse Voronoi partitions trained by k-means++.
     getter nlist : Int32
+
+    # Default number of nearest Voronoi cells probed during `#search`.
+    #
+    # Increasing `nprobe` trades query latency for higher recall (reaching 100%
+    # exact recall when `nprobe >= nlist`). Can also be overridden per query.
     property nprobe : Int32
+
+    # Maximum number of Lloyd's iterations executed during k-means training.
     getter max_kmeans_iters : Int32
+
+    # Dimensionality of indexed vectors, or `nil` until `#train` or `#add` establishes it.
     getter dimension : Int32?
 
     @lock = Sync::RWLock.new
@@ -1671,6 +1824,15 @@ module Ivf
     @add_buf : Pointer(Float32) = Pointer(Float32).null
     @add_buf_dim : Int32 = 0
 
+    # Creates an untrained `IvfFlatIndex`.
+    #
+    # - *metric*: distance/similarity metric for indexing and search.
+    # - *nlist*: target number of k-means++ Voronoi clusters (must be `>= 1`).
+    # - *nprobe*: default number of nearest clusters probed per query (must be `>= 1`).
+    # - *max_kmeans_iters*: maximum Lloyd's iterations during centroid training.
+    # - *seed*: deterministic RNG seed for k-means++ initialization.
+    #
+    # Raises `ArgumentError` if *nlist* or *nprobe* is less than `1`.
     def initialize(
       @metric : Metric = Metric::Cosine,
       @nlist : Int32 = 16,
@@ -1690,24 +1852,32 @@ module Ivf
       @scratch_free_mask = Atomic(UInt64).new(1_u64)
     end
 
+    # Returns the number of active vectors stored in the index.
     def size : Int32
       @lock.read { @live_count }
     end
 
+    # Returns `true` if the index contains no vectors.
     def empty? : Bool
       size == 0
     end
 
+    # Returns `true` once coarse Voronoi centroids have been trained.
     def trained? : Bool
       @lock.read { @trained }
     end
 
+    # Returns `true` if a vector with the given *id* is present in the index.
     def contains?(id : Int64) : Bool
       @lock.read { @id_to_loc.has_key?(id) }
     end
 
     # Trains `min(nlist, vectors.size)` Voronoi centroids via k-means++ seeding
-    # and Lloyd's iterations, then re-assigns any previously inserted vectors.
+    # and Lloyd's iterations, then re-assigns all previously inserted vectors
+    # into the new cluster lists.
+    #
+    # Raises `ArgumentError` if *vectors* is empty, contains 0-dimensional
+    # vectors, contains non-finite values, or has mismatched dimensions.
     def train(vectors : Array(Array(Float32))) : Nil
       raise ArgumentError.new("Cannot train IvfFlatIndex on empty vector set") if vectors.empty?
       first_dim = vectors[0].size
@@ -1742,6 +1912,14 @@ module Ivf
       end
     end
 
+    # Inserts or overwrites (upserts) the vector associated with *id*.
+    #
+    # If the index is `#trained?`, *vector* is assigned to its nearest L2
+    # Voronoi centroid; otherwise it is appended to an internal staging list
+    # until `#train` or lazy auto-training runs.
+    #
+    # Raises `ArgumentError` if *vector* is empty, contains non-finite values,
+    # or does not match the index's `#dimension`.
     def add(id : Int64, vector : Array(Float32) | Slice(Float32)) : Nil
       src_ptr = vector.to_unsafe
       src_len = vector.size
@@ -1778,10 +1956,24 @@ module Ivf
       end
     end
 
+    # Removes the vector with the given *id* via O(1) swap-remove within its
+    # cluster (or staging) list.
+    #
+    # Returns `true` if the vector existed and was removed, or `false` otherwise.
     def delete(id : Int64) : Bool
       @lock.write { delete_unlocked(id) }
     end
 
+    # Probes the closest `nprobe || self.nprobe` Voronoi partitions and returns
+    # up to *k* `{id, distance}` pairs sorted ascending by `{distance, id}`.
+    #
+    # If the index is untrained and `#size >= #nlist`, centroids are lazily
+    # trained from the live vectors before searching; while `#size < #nlist`,
+    # all staged vectors are scanned exactly. Returns an empty array when
+    # `k <= 0` or the index is empty.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -1878,6 +2070,16 @@ module Ivf
       end
     end
 
+    # Probes the closest `nprobe || self.nprobe` Voronoi partitions and returns
+    # up to *k* `{id, distance}` pairs whose IDs satisfy *filter*, sorted
+    # ascending by `{distance, id}`.
+    #
+    # Lazily auto-trains once `#size >= #nlist`, or scans staged vectors exactly
+    # before then. The block is evaluated before distance computation for each
+    # candidate in the probed cells.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -2441,6 +2643,32 @@ module Ivf
   # (`4 * dim / m`x memory compression vs raw `Float32`). At query time, probes
   # the `nprobe` closest centroids using precomputed residual L2 lookup tables
   # and 4-way batched Asymmetric Distance Computation (ADC).
+  #
+  # Vector dimensionality must be evenly divisible by `#m`. Vectors inserted
+  # before `#train` are staged in full precision and automatically trained on
+  # the first `#search` once `#size >= #nlist`. All operations are thread-safe
+  # via `Sync::RWLock`.
+  #
+  # ```
+  # require "ivf"
+  #
+  # rng = Random.new(42)
+  # vectors = Array.new(64) { Array.new(32) { rng.next_float.to_f32 } }
+  #
+  # ivf_pq = Ivf::IvfPqIndex.new(
+  #   metric: Ivf::Metric::Cosine,
+  #   nlist: 8,
+  #   nprobe: 4,
+  #   m: 8,
+  #   ksub: 32,
+  # )
+  # ivf_pq.train(vectors)
+  # vectors.each_with_index { |vec, i| ivf_pq.add(i.to_i64, vec) }
+  #
+  # hits = ivf_pq.search(vectors[0], 5)
+  # hits.first[0]       # => 0_i64
+  # ivf_pq.memory_bytes # => 512_i64
+  # ```
   class IvfPqIndex
     # Contiguous per-cluster PQ code posting list (zero tombstones).
     private class PqClusterList
@@ -2531,12 +2759,29 @@ module Ivf
       end
     end
 
+    # Distance / similarity metric used by this index.
     getter metric : Metric
+
+    # Target number of coarse Voronoi partitions trained by k-means++.
     getter nlist : Int32
+
+    # Default number of nearest Voronoi cells probed during `#search`.
+    #
+    # Can also be overridden per query via the `nprobe:` argument to `#search`.
     property nprobe : Int32
+
+    # Number of equal-width PQ subspaces (bytes per encoded vector).
+    #
+    # Indexed vector dimensionality must be evenly divisible by `m`.
     getter m : Int32
+
+    # Number of codewords per PQ subspace (`1..256`).
     getter ksub : Int32
+
+    # Maximum number of k-means iterations for coarse centroid and PQ codebook training.
     getter max_kmeans_iters : Int32
+
+    # Dimensionality of indexed vectors, or `nil` until `#train` or `#add` establishes it.
     getter dimension : Int32?
 
     @lock = Sync::RWLock.new
@@ -2575,6 +2820,18 @@ module Ivf
     @add_buf_dim : Int32 = 0
     @add_code_buf : Pointer(UInt8) = Pointer(UInt8).null
 
+    # Creates an untrained `IvfPqIndex`.
+    #
+    # - *metric*: distance/similarity metric for indexing and search.
+    # - *nlist*: target number of coarse Voronoi clusters (must be `>= 1`).
+    # - *nprobe*: default number of nearest clusters probed per query (must be `>= 1`).
+    # - *m*: number of PQ subspaces / bytes per encoded vector (must be `>= 1` and
+    #   evenly divide the vector dimensionality).
+    # - *ksub*: number of codewords per PQ subspace (must be in `1..256`).
+    # - *max_kmeans_iters*: maximum k-means iterations for coarse and PQ training.
+    # - *seed*: deterministic RNG seed for k-means++ and PQ codebook initialization.
+    #
+    # Raises `ArgumentError` if *nlist*, *nprobe*, *m*, or *ksub* are out of range.
     def initialize(
       @metric : Metric = Metric::Cosine,
       @nlist : Int32 = 16,
@@ -2603,29 +2860,39 @@ module Ivf
       @scratch_free_mask = Atomic(UInt64).new(1_u64)
     end
 
+    # Returns the number of active vectors stored in the index.
     def size : Int32
       @lock.read { @live_count }
     end
 
+    # Returns `true` if the index contains no vectors.
     def empty? : Bool
       size == 0
     end
 
+    # Returns `true` once coarse centroids and residual PQ codebooks have been trained.
     def trained? : Bool
       @lock.read { @trained }
     end
 
+    # Returns `true` if a vector with the given *id* is present in the index.
     def contains?(id : Int64) : Bool
       @lock.read { @id_to_loc.has_key?(id) }
     end
 
-    # Compact PQ code footprint in bytes for active vectors (`size * m` bytes).
+    # Returns the compact PQ code payload footprint in bytes for active vectors
+    # (`size * m` bytes vs `size * dimension * 4` for raw `Float32`).
     def memory_bytes : Int64
       @lock.read { @live_count.to_i64 * @m.to_i64 }
     end
 
-    # Trains coarse Voronoi centroids and residual Product Quantizer codebooks
-    # from `vectors`, then encodes and indexes any previously staged vectors.
+    # Trains `min(nlist, vectors.size)` coarse Voronoi centroids and residual
+    # `VectorDistance::ProductQuantizer` codebooks from *vectors*, then encodes
+    # and indexes any previously staged vectors.
+    #
+    # Raises `ArgumentError` if *vectors* is empty, contains 0-dimensional
+    # vectors, has a dimensionality not evenly divisible by `#m`, contains
+    # non-finite values, or has mismatched dimensions.
     def train(vectors : Array(Array(Float32))) : Nil
       raise ArgumentError.new("Cannot train IvfPqIndex on empty vector set") if vectors.empty?
       first_dim = vectors[0].size
@@ -2662,6 +2929,15 @@ module Ivf
       end
     end
 
+    # Inserts or overwrites (upserts) the vector associated with *id*.
+    #
+    # If the index is `#trained?`, *vector* is assigned to its nearest L2
+    # Voronoi centroid and its residual `r = x - centroid(x)` is encoded into an
+    # `#m`-byte PQ code; otherwise it is staged in full precision until `#train`
+    # or lazy auto-training runs.
+    #
+    # Raises `ArgumentError` if *vector* is empty, has dimensionality not evenly
+    # divisible by `#m`, contains non-finite values, or does not match `#dimension`.
     def add(id : Int64, vector : Array(Float32) | Slice(Float32)) : Nil
       src_ptr = vector.to_unsafe
       src_len = vector.size
@@ -2716,10 +2992,25 @@ module Ivf
       end
     end
 
+    # Removes the vector with the given *id* via O(1) swap-remove within its
+    # cluster (or staging) list.
+    #
+    # Returns `true` if the vector existed and was removed, or `false` otherwise.
     def delete(id : Int64) : Bool
       @lock.write { delete_unlocked(id) }
     end
 
+    # Probes the closest `nprobe || self.nprobe` Voronoi partitions using
+    # residual Asymmetric Distance Computation (ADC) and returns up to *k*
+    # `{id, distance}` pairs sorted ascending by `{distance, id}`.
+    #
+    # If the index is untrained and `#size >= #nlist`, coarse centroids and PQ
+    # codebooks are lazily trained from staged vectors before searching; while
+    # `#size < #nlist`, staged vectors are scanned exactly. Returns an empty
+    # array when `k <= 0` or the index is empty.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -2888,6 +3179,16 @@ module Ivf
       end
     end
 
+    # Probes the closest `nprobe || self.nprobe` Voronoi partitions using
+    # residual ADC and returns up to *k* `{id, distance}` pairs whose IDs
+    # satisfy *filter*, sorted ascending by `{distance, id}`.
+    #
+    # Lazily auto-trains once `#size >= #nlist`, or scans staged vectors exactly
+    # before then. The block is evaluated before distance computation for each
+    # candidate in the probed cells.
+    #
+    # Raises `ArgumentError` if *query* contains non-finite values or does not
+    # match the index's `#dimension`.
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
